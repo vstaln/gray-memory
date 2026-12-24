@@ -29,6 +29,7 @@ pub struct HistoryEntry {
     pub old_text: String,
     pub op: String,
     pub session: String,
+    pub project: String,
 }
 
 /// First sentence of an entry, without its " Why:" trailer: cut at the
@@ -76,6 +77,7 @@ fn sentence_end(text: &str) -> Option<&str> {
 pub struct MemoryStore {
     root: PathBuf,
     project: String,
+    folder: Option<PathBuf>,
     terms: Vec<String>,
 }
 
@@ -93,8 +95,87 @@ impl MemoryStore {
         Ok(Self {
             root: home.join("memory"),
             project,
+            folder: Some(project_root),
             terms,
         })
+    }
+
+    pub(crate) fn at(home: &Path, project: String) -> Self {
+        Self {
+            root: home.join("memory"),
+            project,
+            folder: None,
+            terms: Vec::new(),
+        }
+    }
+
+    pub(crate) fn edit_here(&self, scope: Scope, key: &str, text: &str) -> anyhow::Result<()> {
+        validate_text(text)?;
+        let old = self
+            .get(scope, key)?
+            .with_context(|| format!("no memory entry named '{key}'"))?;
+        if old != text {
+            self.append_history(scope, key, &old, "update")?;
+            self.upsert(scope, key, text)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_here(&self, scope: Scope, key: &str) -> anyhow::Result<()> {
+        let old = self
+            .get(scope, key)?
+            .with_context(|| format!("no memory entry named '{key}'"))?;
+        self.append_history(scope, key, &old, "remove")?;
+        self.remove(scope, key)
+    }
+
+    pub(crate) fn removed(&self, limit: usize) -> anyhow::Result<Vec<(String, HistoryEntry)>> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for entry in self.history_tail(usize::MAX)?.into_iter().rev() {
+            let (scope, place) = match entry.scope.as_str() {
+                "user" => (Scope::User, "user".to_string()),
+                "project" if entry.project.len() == 64 => (Scope::Project, entry.project.clone()),
+                _ => continue,
+            };
+            if !seen.insert((place.clone(), entry.key.clone())) || entry.op != "remove" {
+                continue;
+            }
+            let here = Self {
+                root: self.root.clone(),
+                project: entry.project.clone(),
+                folder: None,
+                terms: Vec::new(),
+            };
+            if here.get(scope, &entry.key)?.is_none() {
+                out.push((place, entry));
+            }
+            if out.len() == limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn restore_here(&self, scope: Scope, key: &str) -> anyhow::Result<()> {
+        let entry = self
+            .history_tail(usize::MAX)?
+            .into_iter()
+            .rev()
+            .find(|e| {
+                e.key == key
+                    && e.op == "remove"
+                    && e.scope == scope_label(scope)
+                    && (matches!(scope, Scope::User) || e.project == self.project)
+            })
+            .with_context(|| format!("no deleted memory named '{key}'"))?;
+        validate_text(&entry.old_text)?;
+        ensure!(
+            self.get(scope, key)?.is_none(),
+            "a memory named '{key}' already exists"
+        );
+        self.upsert(scope, key, &entry.old_text)?;
+        Ok(())
     }
 
     fn path(&self, scope: Scope) -> PathBuf {
@@ -670,6 +751,7 @@ impl MemoryStore {
             "key": key,
             "old_text": old_text,
             "op": op,
+            "project": if matches!(scope, Scope::Project) { self.project.as_str() } else { "" },
             "session": std::env::var("GRAY_SESSION_ID").unwrap_or_default(),
         });
         writeln!(file, "{line}")?;
@@ -739,6 +821,9 @@ impl MemoryStore {
                 }
             }
             atomic_write(&path, &render(&store))?;
+            if let (Scope::Project, Some(folder)) = (scope, &self.folder) {
+                crate::page::remember_folder(&self.root, &self.project, folder);
+            }
             let touched: Vec<String> = before
                 .iter()
                 .filter(|(k, v)| store.entries.get(*k) != Some(*v))
@@ -1004,7 +1089,7 @@ const UNUSED_DAYS: i64 = 30;
 
 const HINT_CHARS: usize = 64;
 
-fn hint(key: &str, text: &str) -> String {
+pub(crate) fn hint(key: &str, text: &str) -> String {
     let mut plain = String::new();
     let mut depth = 0usize;
     for c in text.chars() {

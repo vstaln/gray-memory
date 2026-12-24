@@ -41,6 +41,43 @@ const LOG_MAX_BYTES: u64 = 256 * 1024;
 const MAX_COMMANDS: usize = 8;
 pub const TURNS_PER_DISTILL: u32 = 20;
 
+pub(crate) fn automatic(home: &Path) -> Result<(), Option<String>> {
+    let root = home.join("memory");
+    if root.join("distill.off").exists() {
+        return Err(None);
+    }
+    if !root.join("distill.stopped").exists() {
+        return Ok(());
+    }
+    let status = read_status(&root);
+    let day = status.failed_ts.get(..10).unwrap_or_default();
+    let day = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .map(|d| d.format(" on %-d %B").to_string())
+        .unwrap_or_default();
+    Err(Some(format!(
+        "Stopped{day} after failing {MAX_FAILURES} times in a row"
+    )))
+}
+
+pub(crate) fn set_automatic(home: &Path, on: bool) -> anyhow::Result<()> {
+    let root = home.join("memory");
+    crate::store::private_dir(&root)?;
+    let off = root.join("distill.off");
+    if !on {
+        return Ok(std::fs::write(off, "")?);
+    }
+    for marker in [off, root.join("distill.stopped")] {
+        match std::fs::remove_file(marker) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    let mut status = read_status(&root);
+    status.consecutive_failures = 0;
+    write_status(&root, &status);
+    Ok(())
+}
+
 fn now_iso() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
@@ -147,7 +184,10 @@ impl Drop for RemoveOnDrop<'_> {
 pub fn pre_compact(home: &Path, params: &serde_json::Value) -> anyhow::Result<()> {
     ensure!(!crate::cli::disabled(), "memory disabled (GRAY_NO_MEMORY)");
     // Recursion guard: a distill worker is itself a `gray -p` session.
-    if std::env::var_os("GRAY_MEMORY_DISTILL").is_some() || !crate::enabled(home) {
+    if std::env::var_os("GRAY_MEMORY_DISTILL").is_some()
+        || !crate::enabled(home)
+        || home.join("memory").join("distill.off").exists()
+    {
         return Ok(());
     }
     let sid = params["session"]["id"].as_str().unwrap_or("");
@@ -188,7 +228,10 @@ pub fn pre_compact(home: &Path, params: &serde_json::Value) -> anyhow::Result<()
 
 pub fn on_turn_end(home: &Path, params: &serde_json::Value) -> anyhow::Result<()> {
     ensure!(!crate::cli::disabled(), "memory disabled (GRAY_NO_MEMORY)");
-    if std::env::var_os("GRAY_MEMORY_DISTILL").is_some() || !crate::enabled(home) {
+    if std::env::var_os("GRAY_MEMORY_DISTILL").is_some()
+        || !crate::enabled(home)
+        || home.join("memory").join("distill.off").exists()
+    {
         return Ok(());
     }
     let sid = params["session"]["id"]

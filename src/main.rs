@@ -34,6 +34,9 @@ fn manifest() -> serde_json::Value {
         "commands": gray_memory::COMMANDS,
         "command_descriptions": {"/memory": "curated notes shared across sessions"},
         "hooks": ["prompt/context", "compact/before", "turn_end"],
+        "pages": [
+            {"id": "memories", "title": "Memories", "icon": "book", "place": "settings", "argv": ["page"]},
+        ],
         "completion": [
             {"arg": "list", "description": "list memory entries"},
             {"arg": "show", "description": "print one entry in full"},
@@ -281,6 +284,16 @@ fn main() {
         };
         let cwd = cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         gray_memory::distill::run(&home, &sid, &cwd, model.as_deref(), transcript.as_deref());
+        return;
+    }
+    if args.first().map(String::as_str) == Some("page") {
+        match gray_memory::memory_home().and_then(|h| gray_memory::page::run(&h, &args[1..])) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("{e:#}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
     if args.is_empty() {

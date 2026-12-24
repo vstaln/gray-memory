@@ -7,6 +7,7 @@
 
 pub mod cli;
 pub mod distill;
+pub mod page;
 pub mod redact;
 pub mod store;
 
