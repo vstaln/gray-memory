@@ -38,6 +38,8 @@ pub enum MemoryCommand {
     Edit { key: String, text: String },
     /// Forget a named entry for future sessions
     Remove { key: String },
+    /// Show which entries would be attached to a message
+    Match { message: String },
     /// Forget every entry in the scope
     Clear,
     /// Review entries against the keep/delete rule (advisory; deletes nothing)
@@ -158,6 +160,15 @@ pub fn run_at(
                     n => format!("Memory cleared ({n} entries)."),
                 }
             ));
+        }
+        MemoryCommand::Match { message } => {
+            let found = store.matching(message)?;
+            if found.is_empty() {
+                out.push_str("No entry matches that message.\n");
+            }
+            for (_, key, text) in found {
+                out.push_str(&crate::matching::told(&key, &text));
+            }
         }
         MemoryCommand::Audit => {
             out.push_str(&store.audit(args.scope)?);

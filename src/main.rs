@@ -44,6 +44,7 @@ fn manifest() -> serde_json::Value {
             {"arg": "set", "description": "add an entry"},
             {"arg": "edit", "description": "rewrite an entry"},
             {"arg": "remove", "description": "delete an entry"},
+            {"arg": "match", "description": "test what a message would bring up"},
             {"arg": "clear", "description": "delete every entry"},
             {"arg": "audit", "description": "check entries against the code"},
             {"arg": "review", "description": "mark unused or broken entries stale"},

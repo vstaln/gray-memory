@@ -86,7 +86,7 @@ impl MemoryStore {
         let cwd = cwd
             .canonicalize()
             .context("cannot resolve memory project directory")?;
-        let project_root = crate::find_git_root(&cwd).unwrap_or(cwd);
+        let project_root = crate::find_git_root(&cwd).map(main_checkout).unwrap_or(cwd);
         let project = format!(
             "{:x}",
             Sha256::digest(project_root.as_os_str().as_encoded_bytes())
@@ -216,7 +216,7 @@ impl MemoryStore {
 
     pub fn snapshot(&self, session: Option<&str>) -> anyhow::Result<String> {
         Ok(match self.serve(session, None)? {
-            Served::Full(text) | Served::Delta(text) => text,
+            Served::Full(text) | Served::Delta(text) | Served::Again(text) => text,
         })
     }
 
@@ -275,20 +275,86 @@ impl MemoryStore {
             state.project = self.project.clone();
             state.base = index.render();
             state.served = current;
+            state.attached.clear();
             Served::Full(state.base.clone())
         } else if state.served == current {
-            Served::Full(state.base.clone())
+            if state.last.is_empty() {
+                Served::Full(state.base.clone())
+            } else {
+                Served::Again(state.last.clone())
+            }
         } else {
             state.seq += 1;
             let delta = render_delta(state.seq, &state.served, &current);
             state.served = current;
             Served::Delta(delta)
         };
+        let out = match transcript.and_then(crate::matching::asked) {
+            Some((id, ask)) if id != state.asked || fresh || compacted => {
+                state.asked = id;
+                match self.attach(&ask, &mut state.attached)? {
+                    Some(notes) => match out {
+                        Served::Again(_) => Served::Delta(notes),
+                        Served::Full(base) if !(fresh || compacted) && base == state.base => {
+                            Served::Delta(notes)
+                        }
+                        Served::Full(text) => Served::Full(format!("{text}{notes}")),
+                        Served::Delta(text) => Served::Delta(format!("{text}{notes}")),
+                    },
+                    None => out,
+                }
+            }
+            _ => out,
+        };
+        state.last = crate::served_text(&out);
         atomic_write(&path, &serde_json::to_string(&state)?)?;
         if fresh {
             prune_snapshots(&dir);
         }
         Ok(out)
+    }
+
+    fn attach(
+        &self,
+        ask: &str,
+        attached: &mut BTreeMap<String, String>,
+    ) -> anyhow::Result<Option<String>> {
+        let found: Vec<(String, String, String)> = self
+            .matching(ask)?
+            .into_iter()
+            .filter(|(id, _, text)| attached.get(id) != Some(text))
+            .collect();
+        if found.is_empty() {
+            return Ok(None);
+        }
+        let mut out = String::from("Memories that may bear on this message:\n");
+        for (_, key, text) in &found {
+            out.push_str(&crate::matching::told(key, text));
+        }
+        let _ = self.update_meta(|m| {
+            for (id, _, _) in &found {
+                m.used.insert(id.clone(), today());
+            }
+        });
+        attached.extend(found.into_iter().map(|(id, _, text)| (id, text)));
+        Ok(Some(out))
+    }
+
+    pub fn matching(&self, ask: &str) -> anyhow::Result<Vec<(String, String, String)>> {
+        let meta = self.read_meta();
+        let mut notes = Vec::new();
+        for scope in [Scope::Project, Scope::User] {
+            for (key, text) in self.read_store(scope)?.entries {
+                let id = self.meta_key(scope, &key);
+                if !meta.stale.contains_key(&id) {
+                    notes.push((id, key, text));
+                }
+            }
+        }
+        Ok(crate::matching::best(ask, &notes)
+            .into_iter()
+            .cloned()
+            .collect())
     }
 
     fn current_index(&self) -> anyhow::Result<Index> {
@@ -312,7 +378,7 @@ impl MemoryStore {
         })
     }
 
-    fn index(&self, scope: Scope) -> anyhow::Result<(Vec<(String, String)>, usize)> {
+    fn index(&self, scope: Scope) -> anyhow::Result<(Vec<(String, String)>, Vec<String>)> {
         let store = self.read_store(scope)?;
         let meta = self.read_meta();
         let mut rows: Vec<(usize, &str, &String, &String)> = store
@@ -336,12 +402,16 @@ impl MemoryStore {
         });
         let mut kept = Vec::new();
         let mut used = 0;
-        let mut dropped = 0;
+        let mut dropped = Vec::new();
+        let most = match scope {
+            Scope::Project => PROJECT_BYTES,
+            Scope::User => USER_BYTES,
+        };
         for (_, _, key, text) in rows {
             let hint = hint(key, text);
             let line = key.len() + hint.len() + 5;
-            if used + line > SNAPSHOT_SCOPE_BYTES - CAP_NOTICE_RESERVE {
-                dropped += 1;
+            if used + line > most - CAP_NOTICE_RESERVE {
+                dropped.push(key.clone());
                 continue;
             }
             used += line;
@@ -370,7 +440,7 @@ impl MemoryStore {
 
     pub fn profile(&self, scope: Scope) -> anyhow::Result<String> {
         let (rows, dropped) = self.index(scope)?;
-        Ok(render_rows(&rows, dropped))
+        Ok(render_rows(&rows, &dropped))
     }
 
     pub fn show(&self, scope: Scope, key: &str) -> anyhow::Result<Option<(Scope, String)>> {
@@ -974,7 +1044,10 @@ impl MemoryStore {
 pub enum Served {
     Full(String),
     Delta(String),
+    Again(String),
 }
+
+const NAMES_BYTES: usize = 2048;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -986,6 +1059,9 @@ struct SessionState {
     seq: u64,
     boundaries: u64,
     offset: u64,
+    last: String,
+    asked: String,
+    attached: BTreeMap<String, String>,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -997,9 +1073,9 @@ struct Meta {
 
 struct Index {
     project: Vec<(String, String)>,
-    project_dropped: usize,
+    project_dropped: Vec<String>,
     user: Vec<(String, String)>,
-    user_dropped: usize,
+    user_dropped: Vec<String>,
     alive: std::collections::BTreeSet<String>,
 }
 
@@ -1007,10 +1083,10 @@ impl Index {
     fn render(&self) -> String {
         let mut out = String::new();
         for (label, rows, dropped) in [
-            ("Project", &self.project, self.project_dropped),
-            ("User", &self.user, self.user_dropped),
+            ("Project", &self.project, &self.project_dropped),
+            ("User", &self.user, &self.user_dropped),
         ] {
-            if rows.is_empty() && dropped == 0 {
+            if rows.is_empty() && dropped.is_empty() {
                 continue;
             }
             out.push_str(&format!("{label}:\n{}", render_rows(rows, dropped)));
@@ -1031,11 +1107,26 @@ impl Index {
     }
 }
 
-fn render_rows(rows: &[(String, String)], dropped: usize) -> String {
+fn render_rows(rows: &[(String, String)], dropped: &[String]) -> String {
     let mut out: String = rows.iter().map(|(k, h)| format!("- {k}: {h}\n")).collect();
-    if dropped > 0 {
+    let mut names = String::new();
+    let mut left = 0;
+    for key in dropped {
+        if names.len() + key.len() + 2 > NAMES_BYTES {
+            left += 1;
+            continue;
+        }
+        if !names.is_empty() {
+            names.push_str(", ");
+        }
+        names.push_str(key);
+    }
+    if !names.is_empty() {
+        out.push_str(&format!("Also saved, by name: {names}\n"));
+    }
+    if left > 0 {
         out.push_str(&format!(
-            "{CAP_NOTICE_PREFIX}{dropped} older entries not shown; `gray memory list` prints them all)\n"
+            "{CAP_NOTICE_PREFIX}{left} older entries not shown; `gray memory list` prints them all)\n"
         ));
     }
     out
@@ -1238,6 +1329,19 @@ fn expand_home(path: &str) -> PathBuf {
 const GENERIC_TERMS: &[&str] = &[
     "home", "users", "content", "src", "code", "projects", "repos", "work", "tmp", "admin",
 ];
+
+fn main_checkout(root: PathBuf) -> PathBuf {
+    std::fs::read_to_string(root.join(".git"))
+        .ok()
+        .and_then(|link| {
+            let (repo, _) = link
+                .trim()
+                .strip_prefix("gitdir: ")?
+                .split_once("/.git/worktrees/")?;
+            PathBuf::from(repo).canonicalize().ok()
+        })
+        .unwrap_or(root)
+}
 
 fn project_terms(root: &Path) -> Vec<String> {
     let Some(name) = root.file_name().and_then(|n| n.to_str()) else {
@@ -1462,7 +1566,8 @@ fn render(store: &Store) -> String {
 /// editor tokens and not the executor's, and provenance is the same trade.
 /// Byte budget for one scope's injected memory block: a snapshot that rides
 /// in every turn's system prompt is billed every turn.
-const SNAPSHOT_SCOPE_BYTES: usize = 1024;
+const PROJECT_BYTES: usize = 1024;
+const USER_BYTES: usize = 3072;
 
 const SUMMARY_CHARS: usize = 120;
 
