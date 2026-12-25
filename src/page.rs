@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::store::{MemoryStore, Scope, hint};
 
 const USER: &str = "user";
+const LATEST: usize = 8;
 
 fn open(home: &Path, place: &str) -> anyhow::Result<(MemoryStore, Scope)> {
     if place == USER {
@@ -100,21 +101,55 @@ fn readable(key: &str) -> String {
 }
 
 fn rows(store: &MemoryStore, scope: Scope, place: &str) -> anyhow::Result<Vec<Value>> {
-    Ok(store
-        .entries(scope)?
-        .into_iter()
-        .map(|(key, text)| {
-            json!({
-                "id": key,
-                "title": readable(&key),
-                "detail": hint(&key, &text),
-                "actions": [
-                    {"label": "Edit", "edit": text, "argv": ["page", "edit", place, key]},
-                    {"label": "Delete", "argv": ["page", "drop", place, key], "confirm": "Really delete"},
-                ],
-            })
-        })
-        .collect())
+    let entries = store.entries(scope)?.into_iter();
+    Ok(entries.map(|(key, text)| row(place, &key, &text)).collect())
+}
+
+fn row(place: &str, key: &str, text: &str) -> Value {
+    json!({
+        "id": key,
+        "title": readable(key),
+        "detail": hint(key, text),
+        "actions": [
+            {"label": "Edit", "edit": text, "argv": ["page", "edit", place, key]},
+            {"label": "Delete", "argv": ["page", "drop", place, key], "confirm": "Really delete"},
+        ],
+    })
+}
+
+fn chat(home: &Path, folder: &Path) -> anyhow::Result<String> {
+    let project = crate::find_git_root(folder).unwrap_or_else(|| folder.to_path_buf());
+    let mut all = Vec::new();
+    for place in [USER.to_string(), hash(&project)] {
+        let (store, scope) = open(home, &place)?;
+        for (saved, key, text) in store.dated(scope)? {
+            all.push((saved, place.clone(), key, text));
+        }
+    }
+    all.sort_by(|a, b| b.0.cmp(&a.0));
+    let step = match (crate::enabled(home), crate::distill::automatic(home)) {
+        (false, _) => "Not used in chats".to_string(),
+        (_, Err(Some(_))) => "Automatic saving is paused".to_string(),
+        (_, Err(None)) => "Automatic saving is off".to_string(),
+        _ => all.first().map_or_else(
+            || "Nothing saved yet".to_string(),
+            |(_, _, key, _)| format!("Latest: {}", readable(key)),
+        ),
+    };
+    let rows: Vec<Value> = all
+        .iter()
+        .take(LATEST)
+        .map(|(_, place, key, text)| row(place, key, text))
+        .collect();
+    Ok(json!({"version": 1, "strip": {
+        "icon": "book",
+        "title": "Memory",
+        "count": if all.is_empty() { String::new() } else { format!("{} saved", all.len()) },
+        "step": step,
+        "rows": rows,
+        "actions": [{"label": "See all memories", "page": ["page"]}],
+    }})
+    .to_string())
 }
 
 pub fn show(home: &Path) -> anyhow::Result<String> {
@@ -216,6 +251,7 @@ pub fn run(home: &Path, words: &[String]) -> anyhow::Result<String> {
     let line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     match words.as_slice() {
         [] => return show(home),
+        ["chat"] => return chat(home, &std::env::current_dir()?),
         ["on"] => crate::set_enabled(home, true)?,
         ["off"] => crate::set_enabled(home, false)?,
         ["auto-on"] => crate::distill::set_automatic(home, true)?,

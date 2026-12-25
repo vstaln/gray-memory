@@ -32,7 +32,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const TRANSCRIPT_WAIT: Duration = Duration::from_secs(12);
 /// Under the host's `compact/before` request timeout (20s).
 const PRE_COMPACT_READ_TIMEOUT: Duration = Duration::from_secs(10);
-const DISTILL_TIMEOUT: Duration = Duration::from_secs(120);
+const DISTILL_TIMEOUT: Duration = Duration::from_secs(300);
+const RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 const INGEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FAILURES: u32 = 3;
 const TRANSCRIPT_LAST: usize = 40;
@@ -41,12 +42,18 @@ const LOG_MAX_BYTES: u64 = 256 * 1024;
 const MAX_COMMANDS: usize = 8;
 pub const TURNS_PER_DISTILL: u32 = 20;
 
+fn stopped(root: &Path) -> bool {
+    std::fs::metadata(root.join("distill.stopped"))
+        .and_then(|m| m.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age < RETRY_AFTER))
+}
+
 pub(crate) fn automatic(home: &Path) -> Result<(), Option<String>> {
     let root = home.join("memory");
     if root.join("distill.off").exists() {
         return Err(None);
     }
-    if !root.join("distill.stopped").exists() {
+    if !stopped(&root) {
         return Ok(());
     }
     let status = read_status(&root);
@@ -55,7 +62,7 @@ pub(crate) fn automatic(home: &Path) -> Result<(), Option<String>> {
         .map(|d| d.format(" on %-d %B").to_string())
         .unwrap_or_default();
     Err(Some(format!(
-        "Stopped{day} after failing {MAX_FAILURES} times in a row"
+        "Paused{day} after failing {MAX_FAILURES} times in a row. It tries again after a day."
     )))
 }
 
@@ -315,7 +322,7 @@ fn spawn_runner(
 pub fn run(home: &Path, sid: &str, cwd: &Path, model: Option<&str>, transcript: Option<&Path>) {
     let root = home.join("memory");
     let _cleanup = transcript.map(RemoveOnDrop);
-    if crate::store::private_dir(&root).is_err() || root.join("distill.stopped").exists() {
+    if crate::store::private_dir(&root).is_err() || stopped(&root) {
         return;
     }
     let Ok(mut lockfile) = OpenOptions::new()
@@ -347,6 +354,7 @@ pub fn run(home: &Path, sid: &str, cwd: &Path, model: Option<&str>, transcript: 
     st.session = sid.to_string();
     match outcome {
         Ok(sum) => {
+            let _ = std::fs::remove_file(root.join("distill.stopped"));
             st.consecutive_failures = 0;
             st.last_failed = false;
             st.added = sum.added;
@@ -475,6 +483,7 @@ fn distill_text(
         // Internal housekeeping, not a user subagent: keep it out of the
         // gray-subagents panel and tag its session for what it is.
         .env("GRAY_HIDDEN_WORKER", "1")
+        .env("GRAY_THINKING_EFFORT", "low")
         .env("GRAY_SESSION_ORIGIN", "memory-distill")
         .env("GRAY_MEMORY_HOME", &scratch)
         .env("GRAY_NO_MEMORY", "1")
