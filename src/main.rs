@@ -34,12 +34,17 @@ fn manifest() -> serde_json::Value {
         "commands": gray_memory::COMMANDS,
         "command_descriptions": {"/memory": "curated notes shared across sessions"},
         "hooks": ["prompt/context", "compact/before", "turn_end"],
+        "pages": [
+            {"id": "memories", "title": "Memory", "description": "What Gray remembers about you and your work",
+             "icon": "book", "argv": ["page"]},
+        ],
         "completion": [
             {"arg": "list", "description": "list memory entries"},
             {"arg": "show", "description": "print one entry in full"},
             {"arg": "set", "description": "add an entry"},
             {"arg": "edit", "description": "rewrite an entry"},
             {"arg": "remove", "description": "delete an entry"},
+            {"arg": "match", "description": "test what a message would bring up"},
             {"arg": "clear", "description": "delete every entry"},
             {"arg": "audit", "description": "check entries against the code"},
             {"arg": "review", "description": "mark unused or broken entries stale"},
@@ -109,11 +114,7 @@ fn command_run(home: &Path, params: &serde_json::Value) -> serde_json::Value {
                 .collect()
         })
         .unwrap_or_default();
-    let switch = argv
-        .as_slice()
-        .first()
-        .map(String::as_str)
-        .filter(|_| argv.len() == 1);
+    let switch = argv.first().map(String::as_str).filter(|_| argv.len() == 1);
     if let Some(word) = switch
         && matches!(
             word.to_ascii_lowercase().as_str(),
@@ -281,6 +282,16 @@ fn main() {
         };
         let cwd = cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         gray_memory::distill::run(&home, &sid, &cwd, model.as_deref(), transcript.as_deref());
+        return;
+    }
+    if args.first().map(String::as_str) == Some("page") {
+        match gray_memory::memory_home().and_then(|h| gray_memory::page::run(&h, &args[1..])) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("{e:#}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
     if args.is_empty() {

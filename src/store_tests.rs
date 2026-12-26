@@ -303,10 +303,10 @@ fn snapshot_replays_the_base_and_sends_only_deltas_mid_session() {
     let delta = store.snapshot(Some(&sid)).unwrap();
     assert!(delta.starts_with("Memory changes #1"), "{delta}");
     assert!(delta.contains("~ style: Detailed."), "{delta}");
-    assert_eq!(store.snapshot(Some(&sid)).unwrap(), original);
+    assert_eq!(store.snapshot(Some(&sid)).unwrap(), delta.trim_end());
     let resumed =
         MemoryStore::new(store.root.parent().unwrap(), store.root.parent().unwrap()).unwrap();
-    assert_eq!(resumed.snapshot(Some(&sid)).unwrap(), original);
+    assert_eq!(resumed.snapshot(Some(&sid)).unwrap(), delta.trim_end());
     assert!(
         store
             .snapshot(Some(&uuid::Uuid::new_v4().to_string()))
@@ -526,15 +526,16 @@ fn injected_snapshot_keeps_the_newest_entries_and_says_what_it_dropped() {
     .unwrap();
 
     let served = store.profile(Scope::Project).unwrap();
+    let (hints, names) = served.split_once("Also saved, by name: ").expect("names");
     assert!(
-        served.len() <= SNAPSHOT_SCOPE_BYTES,
+        hints.len() <= PROJECT_BYTES,
         "{} bytes is over the budget",
-        served.len()
+        hints.len()
     );
     assert!(served.contains("- newest: "), "{served}");
     assert!(served.contains("- e16: "), "{served}");
     assert!(!served.contains("- oldest: "), "the oldest goes: {served}");
-    assert!(served.contains("older entries not shown"), "{served}");
+    assert!(names.contains("oldest"), "{served}");
     // The dropped entry is a command away, not gone.
     assert!(
         store.list(Scope::Project).unwrap().contains("- oldest: "),
@@ -546,7 +547,7 @@ fn injected_snapshot_keeps_the_newest_entries_and_says_what_it_dropped() {
     let again = store
         .snapshot(Some(&session))
         .expect("a capped snapshot replays");
-    assert_eq!(first, again);
+    assert!(again.ends_with(first.trim_end()), "{again}");
 }
 
 #[test]
@@ -663,6 +664,7 @@ fn ingest_set_refuses_a_verbatim_duplicate_under_a_new_key() {
 #[test]
 fn snapshot_accepts_three_word_session_names() {
     let (_dir, store) = setup();
+    store.snapshot(Some("chiral-xenon-pulsar")).unwrap();
     let named = store.snapshot(Some("chiral-xenon-pulsar")).unwrap();
     assert_eq!(
         store.snapshot(Some("chiral-xenon-pulsar")).unwrap(),
