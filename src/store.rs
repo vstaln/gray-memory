@@ -20,6 +20,8 @@ pub enum Scope {
     Project,
 }
 
+type IndexRows = (Vec<(String, String)>, Vec<String>);
+
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(default)]
 pub struct HistoryEntry {
@@ -378,7 +380,7 @@ impl MemoryStore {
         })
     }
 
-    fn index(&self, scope: Scope) -> anyhow::Result<(Vec<(String, String)>, Vec<String>)> {
+    fn index(&self, scope: Scope) -> anyhow::Result<IndexRows> {
         let store = self.read_store(scope)?;
         let meta = self.read_meta();
         let mut rows: Vec<(usize, &str, &String, &String)> = store
