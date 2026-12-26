@@ -15,24 +15,22 @@ same bytes, no longer built into the binary.
 
 One binary, four surfaces:
 
-- **`memory` tool** (`tool/call`) — the immediate write lane. `remember`
-  lands on `ingest_set`, `amend` on `ingest_edit`; there is no
-  `replace`/`remove`/`clear` in the tool's vocabulary, so the model can
-  only ever add flagged, auditable entries.
-- **manual distill** (`gray-memory distill-run --session SID --cwd DIR
-  [--model M]`) — an on-demand ingest pass: reads the transcript tail via
+- **`memory` tool** (`tool/call`) — the immediate write lane: the model can
+  remove, update, add and show entries. Old text is logged to history.
+- **distill** (`gray-memory distill-run --session SID --cwd DIR
+  [--model M]`) — an ingest pass that reads the transcript tail via
   `gray read`, asks a `--bare --lean` `gray -p` worker what is worth
   keeping, and executes *only* the `ingest-set`/`ingest-edit` lines it
   emits — the worker's `GRAY_MEMORY_HOME` is a throwaway dir and
   `GRAY_NO_MEMORY=1` is set, so a poisoned transcript can at worst leave a
-  flagged entry, never wipe. Nothing invokes it automatically (the
-  turn_end ticker was removed — writes happen inline via the `memory`
-  tool). `gray memory distill-log` tails `<home>/memory/distill.log`; the
+  flagged entry, never wipe. It also runs by itself every
+  20 turns of a session and before compaction. `gray memory distill-log` tails `<home>/memory/distill.log`; the
   bare `/memory` status line reports the last run.
 
 - **`prompt/context`** serves an index, not the entries: one `key: hint`
   line (about 8 words) per entry, ranked by relevance to the session's
-  project and then by recency, capped at 1 KiB per scope. Full text is one
+  project and then by recency, capped at 1 KiB for the project and 3 KiB
+  for the user. Full text is one
   `show` away (the `memory` tool or `gray memory show KEY`). The full index
   goes out once per session; the host drops repeats, so later turns cost
   nothing. When entries change mid-session, only a numbered delta
