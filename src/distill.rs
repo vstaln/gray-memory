@@ -381,10 +381,13 @@ pub fn run(home: &Path, sid: &str, cwd: &Path, model: Option<&str>, transcript: 
             );
         }
         Err(e) => {
-            st.consecutive_failures = (st.consecutive_failures + 1).min(99);
             st.last_failed = true;
             st.failed_ts = now_iso();
             st.note = format!("{e:#}");
+            let limited = st.note.contains("Usage limit reached");
+            if !limited {
+                st.consecutive_failures = (st.consecutive_failures + 1).min(99);
+            }
             log_line(
                 &root,
                 &format!(
@@ -392,7 +395,7 @@ pub fn run(home: &Path, sid: &str, cwd: &Path, model: Option<&str>, transcript: 
                     st.consecutive_failures
                 ),
             );
-            if st.consecutive_failures >= MAX_FAILURES {
+            if !limited && st.consecutive_failures >= MAX_FAILURES {
                 let _ = std::fs::write(
                     root.join("distill.stopped"),
                     format!("{} {}\n", now_iso(), st.note),

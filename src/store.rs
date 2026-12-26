@@ -609,16 +609,6 @@ impl MemoryStore {
     /// CLI view with provenance, so a human can see how old each entry is and
     /// which session wrote it. Separate from [`list`](Self::list) so the
     /// served format stays byte-identical.
-    pub(crate) fn dated(&self, scope: Scope) -> anyhow::Result<Vec<(String, String, String)>> {
-        let store = self.read_store(scope)?;
-        let saved = |key: &str| store.provenance.get(key).and_then(|p| p.saved.clone());
-        Ok(store
-            .entries
-            .iter()
-            .map(|(k, t)| (saved(k).unwrap_or_default(), k.clone(), t.clone()))
-            .collect())
-    }
-
     pub fn list_detailed(&self, scope: Scope) -> anyhow::Result<String> {
         let store = self.read_store(scope)?;
         Ok(store

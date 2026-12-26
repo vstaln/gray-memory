@@ -36,7 +36,7 @@ fn manifest() -> serde_json::Value {
         "hooks": ["prompt/context", "compact/before", "turn_end"],
         "pages": [
             {"id": "memories", "title": "Memory", "description": "What Gray remembers about you and your work",
-             "icon": "book", "argv": ["page"], "chat": ["page", "chat"], "chat_in": "general"},
+             "icon": "book", "argv": ["page"]},
         ],
         "completion": [
             {"arg": "list", "description": "list memory entries"},
