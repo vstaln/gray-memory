@@ -750,7 +750,21 @@ impl MemoryStore {
         self.upsert(scope, key, &trimmed)
     }
 
-    fn scope_holding(&self, scope: Scope, key: &str) -> anyhow::Result<Option<Scope>> {
+    pub(crate) fn place(&self, scope: Scope) -> String {
+        match scope {
+            Scope::User => "user".into(),
+            Scope::Project => self.project.clone(),
+        }
+    }
+
+    pub(crate) fn check_ingest(&self, key: &str, text: &str) -> anyhow::Result<()> {
+        validate_key(key)?;
+        validate_text(text)?;
+        ensure!(has_rationale(text), INGEST_RATIONALE_HINT);
+        Ok(())
+    }
+
+    pub(crate) fn scope_holding(&self, scope: Scope, key: &str) -> anyhow::Result<Option<Scope>> {
         let other = match scope {
             Scope::User => Scope::Project,
             Scope::Project => Scope::User,

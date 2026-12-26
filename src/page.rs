@@ -9,7 +9,7 @@ use crate::store::{MemoryStore, Scope, hint};
 
 const USER: &str = "user";
 
-fn open(home: &Path, place: &str) -> anyhow::Result<(MemoryStore, Scope)> {
+pub(crate) fn open(home: &Path, place: &str) -> anyhow::Result<(MemoryStore, Scope)> {
     if place == USER {
         return Ok((MemoryStore::at(home, String::new()), Scope::User));
     }
@@ -90,7 +90,7 @@ pub fn remember_folder(root: &Path, id: &str, folder: &Path) {
     }
 }
 
-fn readable(key: &str) -> String {
+pub(crate) fn readable(key: &str) -> String {
     let words = key.replace(['-', '_'], " ");
     let mut letters = words.chars();
     letters
@@ -135,7 +135,16 @@ pub fn show(home: &Path) -> anyhow::Result<String> {
         saving["tone"] = json!("warn");
     }
     switches.push(saving);
+    if auto.is_ok() {
+        let asks = crate::saved::asks(home);
+        switches.push(json!({
+            "id": "ask", "title": "Ask before saving", "on": asks,
+            "toggle": ["page", if asks { "ask-off" } else { "ask-on" }],
+        }));
+    }
     let mut sections = vec![json!({"id": "switches", "rows": switches})];
+    let (recent, waiting) = crate::saved::sections(home)?;
+    sections.extend(recent);
     let (store, scope) = open(home, USER)?;
     let mine = rows(&store, scope, USER)?;
     sections
@@ -182,6 +191,7 @@ pub fn show(home: &Path) -> anyhow::Result<String> {
     sections.push(json!({"id": "gone", "title": "Deleted", "fold": true, "rows": gone}));
     Ok(json!({
         "version": 1,
+        "badge": waiting,
         "actions": [{"label": "Add a memory", "edit": "", "argv": ["page", "add", USER]}],
         "sections": sections,
     })
@@ -219,6 +229,10 @@ pub fn run(home: &Path, words: &[String]) -> anyhow::Result<String> {
         ["off"] => crate::set_enabled(home, false)?,
         ["auto-on"] => crate::distill::set_automatic(home, true)?,
         ["auto-off"] => crate::distill::set_automatic(home, false)?,
+        ["ask-on"] => crate::saved::set_asks(home, true)?,
+        ["ask-off"] => crate::saved::set_asks(home, false)?,
+        ["allow", id] => crate::saved::answer(home, id, true)?,
+        ["refuse", id] => crate::saved::answer(home, id, false)?,
         ["add", place, text] => {
             let (store, scope) = open(home, place)?;
             let key = named_after(&store, scope, text)?;

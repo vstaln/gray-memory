@@ -10,6 +10,7 @@ pub mod distill;
 mod matching;
 pub mod page;
 pub mod redact;
+mod saved;
 pub mod store;
 
 use std::path::{Path, PathBuf};
