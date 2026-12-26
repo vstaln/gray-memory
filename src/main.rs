@@ -114,11 +114,7 @@ fn command_run(home: &Path, params: &serde_json::Value) -> serde_json::Value {
                 .collect()
         })
         .unwrap_or_default();
-    let switch = argv
-        .as_slice()
-        .first()
-        .map(String::as_str)
-        .filter(|_| argv.len() == 1);
+    let switch = argv.first().map(String::as_str).filter(|_| argv.len() == 1);
     if let Some(word) = switch
         && matches!(
             word.to_ascii_lowercase().as_str(),
