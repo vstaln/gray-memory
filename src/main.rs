@@ -7,6 +7,11 @@
 //!   `prompt/context` serves the per-session frozen snapshot and
 //!   `command/run` carries `/memory …`.
 //!
+//! The former gray-learn lives in `mods/learn.rs` as a part that is off unless
+//! switched on. It keeps its tools, `/learn`, `/harness` and `~/.gray/harness/`
+//! store. It asks the host questions and waits for the answers, so it runs on
+//! a thread of its own.
+//!
 //! Blocking std I/O, same shape as `gray-questions`; no async runtime.
 
 use std::io::{BufRead, IsTerminal, Write};
@@ -17,6 +22,16 @@ use clap::Parser;
 use gray_memory::cli::{self, MemoryArgs};
 use gray_memory::store::MemoryStore;
 
+#[path = "mods/learn.rs"]
+mod learn;
+mod parts;
+
+const PARTS: &[parts::Part] = &[parts::Part {
+    name: "learn",
+    default: false,
+    description: "lessons the model saves as it works, kept apart from your memory entries",
+}];
+
 #[derive(Parser)]
 #[command(name = "gray-memory", about = "Curated cross-session memory", version)]
 struct Cli {
@@ -24,8 +39,8 @@ struct Cli {
     args: MemoryArgs,
 }
 
-fn manifest() -> serde_json::Value {
-    serde_json::json!({
+fn manifest(parts: &parts::Parts) -> serde_json::Value {
+    let mut m = serde_json::json!({
         "name": gray_memory::PLUGIN_NAME,
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": gray_memory::PROTOCOL,
@@ -56,7 +71,86 @@ fn manifest() -> serde_json::Value {
             {"arg": "on", "description": "inject memory into every turn"},
             {"arg": "off", "description": "stop injecting memory"},
         ],
-    })
+        "parts": parts.manifest(PARTS),
+    });
+    if parts.on("learn") {
+        let part = learn::manifest();
+        for key in ["tools", "commands"] {
+            if let (Some(all), Some(more)) = (m[key].as_array_mut(), part[key].as_array()) {
+                all.extend(more.iter().cloned());
+            }
+        }
+        for name in ["/learn", "/harness"] {
+            m["command_descriptions"][name] = part["command_descriptions"][name].clone();
+        }
+        m["capabilities"] = part["capabilities"].clone();
+        m["subcommands"] = part["subcommands"].clone();
+    }
+    m
+}
+
+/// Whether a request belongs to the learn part.
+fn for_learn(req: &serde_json::Value) -> bool {
+    let name = req["params"]["name"].as_str().unwrap_or("");
+    match req["method"].as_str().unwrap_or("") {
+        "tool/call" => name == "learn" || name.starts_with("harness_"),
+        "command/run" => matches!(name, "/learn" | "/harness"),
+        _ => false,
+    }
+}
+
+/// The learn part on its own thread: requests go in, replies go to stdout.
+struct Learn {
+    requests: std::sync::mpsc::Sender<serde_json::Value>,
+    pending: learn::harness::Pending,
+}
+
+impl Learn {
+    fn start() -> Self {
+        let shared = learn::harness::Shared::new();
+        let pending = shared.pending.clone();
+        let (requests, inbox) = std::sync::mpsc::channel::<serde_json::Value>();
+        std::thread::spawn(move || {
+            for req in inbox {
+                if let (Some(reply), _) = learn::handle(&shared, &req) {
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(out, "{reply}").and_then(|()| out.flush());
+                }
+            }
+        });
+        Self { requests, pending }
+    }
+
+    /// Take a frame that is this part's alone: an answer from the host, or one
+    /// of its own tools and commands. Turn events go to both.
+    fn take(&self, frame: &serde_json::Value) -> bool {
+        if frame.get("method").is_none() {
+            let waiting = frame["id"]
+                .as_str()
+                .and_then(|id| self.pending.lock().ok()?.remove(id));
+            return waiting.is_some_and(|tx| tx.send(frame.clone()).is_ok());
+        }
+        if for_learn(frame) {
+            return self.requests.send(frame.clone()).is_ok();
+        }
+        if frame["method"] == "event/notify" {
+            let _ = self.requests.send(frame.clone());
+        }
+        false
+    }
+}
+
+/// Memory's context with the lessons after it. Turning memory off hides the
+/// entries, not the lessons: those have their own switch.
+fn with_lessons(mut context: serde_json::Value, lessons: Option<String>) -> serde_json::Value {
+    if let Some(lessons) = lessons {
+        let text = match context["text"].as_str().filter(|t| !t.is_empty()) {
+            Some(memory) => format!("{memory}\n\n{lessons}"),
+            None => lessons,
+        };
+        context["text"] = text.into();
+    }
+    context
 }
 
 /// `prompt/context`: the frozen per-session snapshot under the policy line,
@@ -201,6 +295,8 @@ fn tool_call(home: &Path, params: &serde_json::Value) -> serde_json::Value {
 
 fn sidecar_loop() -> anyhow::Result<()> {
     let home = gray_memory::memory_home()?;
+    let parts = parts::Parts::load("memory", PARTS);
+    let learn = parts.on("learn").then(Learn::start);
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -217,6 +313,9 @@ fn sidecar_loop() -> anyhow::Result<()> {
         {
             eprintln!("gray-memory: turn_end: {e:#}");
         }
+        if learn.as_ref().is_some_and(|l| l.take(&v)) {
+            continue;
+        }
         // Notifications (no id) need no reply.
         let Some(id) = v.get("id").and_then(|i| i.as_u64()) else {
             continue;
@@ -224,9 +323,14 @@ fn sidecar_loop() -> anyhow::Result<()> {
         let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let params = v.get("params").cloned().unwrap_or(serde_json::Value::Null);
         let reply = match method {
-            "plugin/manifest" => serde_json::json!({ "id": id, "result": manifest() }),
+            "plugin/manifest" => serde_json::json!({ "id": id, "result": manifest(&parts) }),
             "prompt/context" => {
-                serde_json::json!({ "id": id, "result": prompt_context(&home, &params) })
+                let lessons = learn
+                    .is_some()
+                    .then(|| learn::context_text(&learn::req_cwd(&params)))
+                    .flatten();
+                let context = with_lessons(prompt_context(&home, &params), lessons);
+                serde_json::json!({ "id": id, "result": context })
             }
             "command/run" => serde_json::json!({ "id": id, "result": command_run(&home, &params) }),
             "tool/call" => serde_json::json!({ "id": id, "result": tool_call(&home, &params) }),
@@ -252,7 +356,13 @@ fn sidecar_loop() -> anyhow::Result<()> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("manifest") {
-        println!("{}", manifest());
+        println!("{}", manifest(&parts::Parts::load("memory", PARTS)));
+        return;
+    }
+    if matches!(args.first().map(String::as_str), Some("learn" | "harness"))
+        && parts::Parts::load("memory", PARTS).on("learn")
+    {
+        println!("{}", learn::cli(&args));
         return;
     }
     // `gray-memory distill-run --session SID --cwd DIR [--model M]
@@ -317,5 +427,68 @@ fn main() {
             }
         },
         Err(e) => e.exit(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn names(v: &serde_json::Value) -> Vec<&str> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().or(t.as_str()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn lessons_are_offered_only_while_the_part_is_on() {
+        let m = manifest(&parts::Parts::with(&[]));
+        assert_eq!(names(&m["tools"]), ["memory"]);
+        assert!(m.get("capabilities").is_none());
+        assert_eq!(m["parts"][0]["default"], false);
+
+        let m = manifest(&parts::Parts::with(&["learn"]));
+        let tools = names(&m["tools"]);
+        assert_eq!(tools[..2], ["memory", "learn"]);
+        assert!(tools[2..].iter().all(|t| t.starts_with("harness_")));
+        assert!(names(&m["commands"]).contains(&"/learn"));
+        assert!(names(&m["commands"]).contains(&"/harness"));
+        assert_eq!(m["capabilities"], json!(["host.turn", "host.say"]));
+        // Every tool the part offers is one the router hands to it.
+        for tool in &tools[1..] {
+            assert!(for_learn(
+                &json!({"id": 1, "method": "tool/call", "params": {"name": tool}})
+            ));
+        }
+        assert!(!for_learn(
+            &json!({"id": 1, "method": "tool/call", "params": {"name": "memory"}})
+        ));
+    }
+
+    #[test]
+    fn lessons_follow_memory_and_stand_alone_without_it() {
+        let both = with_lessons(json!({"text": "entries"}), Some("lessons".into()));
+        assert_eq!(both["text"], "entries\n\nlessons");
+        let alone = with_lessons(json!({}), Some("lessons".into()));
+        assert_eq!(alone["text"], "lessons");
+        assert_eq!(with_lessons(json!({}), None), json!({}));
+    }
+
+    #[test]
+    fn host_answers_reach_the_lesson_that_is_waiting() {
+        let (requests, _inbox) = std::sync::mpsc::channel();
+        let learn = Learn {
+            requests,
+            pending: Default::default(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        learn.pending.lock().unwrap().insert("h1".into(), tx);
+        assert!(learn.take(&json!({"id": "h1", "result": {"text": "ok"}})));
+        assert_eq!(rx.recv().unwrap()["result"]["text"], "ok");
+        assert!(!learn.take(&json!({"id": "h9", "result": {}})));
+        assert!(!learn.take(&json!({"id": 4, "method": "plugin/manifest"})));
     }
 }
