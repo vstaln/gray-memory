@@ -122,7 +122,9 @@ impl Learn {
     }
 
     /// Take a frame that is this part's alone: an answer from the host, or one
-    /// of its own tools and commands. Turn events go to both.
+    /// of its own tools and commands. Turn events stay with memory: gray-learn
+    /// never asked Gray for them, so its review after every 25 turns, which
+    /// costs a model call, has never run on its own and doesn't start here.
     fn take(&self, frame: &serde_json::Value) -> bool {
         if frame.get("method").is_none() {
             let waiting = frame["id"]
@@ -132,9 +134,6 @@ impl Learn {
         }
         if for_learn(frame) {
             return self.requests.send(frame.clone()).is_ok();
-        }
-        if frame["method"] == "event/notify" {
-            let _ = self.requests.send(frame.clone());
         }
         false
     }

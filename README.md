@@ -69,7 +69,8 @@ The former `learn` plugin is a part of this one, off unless you turn it on with
 `gray plugin enable memory/learn`. It adds the `learn` tool, the `harness_*`
 tools, `/learn` and `/harness`, and puts saved lessons after memory in the
 context. Lessons keep their own store in `~/.gray/harness/`, so nothing is
-copied or rewritten, and `/memory off` doesn't hide them.
+copied or rewritten, and `/memory off` doesn't hide them. `/harness refine`
+reviews them when you ask; nothing reviews them on its own.
 
 Anyone who had `learn` keeps it: updating moves them here with that part on.
 
