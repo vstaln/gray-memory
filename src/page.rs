@@ -77,6 +77,9 @@ fn named(home: &Path, ids: &[String]) -> BTreeMap<String, PathBuf> {
 
 pub fn remember_folder(root: &Path, id: &str, folder: &Path) {
     let path = root.join("folders.json");
+    let Ok(_lock) = crate::store::lock(&path.with_extension("lock")) else {
+        return;
+    };
     let mut known: BTreeMap<String, PathBuf> = std::fs::read_to_string(&path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())

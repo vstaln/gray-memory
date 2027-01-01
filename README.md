@@ -9,43 +9,43 @@
   <img alt="rust" src="https://img.shields.io/badge/built%20with-rust-orange.svg">
 </p>
 
-Curated cross-session memory for [gray](https://github.com/vstaln/gray),
-as a sidecar plugin (wire v1.1). Extracted from gray core — same store,
-same bytes, no longer built into the binary.
+Gray keeps short notes about decisions and preferences that matter across chats.
 
-One binary, four surfaces:
+## What gets saved
 
-- **`memory` tool** (`tool/call`) — the immediate write lane: the model can
-  remove, update, add and show entries. Old text is logged to history.
-- **distill** (`gray-memory distill-run --session SID --cwd DIR
-  [--model M]`) — an ingest pass that reads the transcript tail via
-  `gray read`, asks a `--bare --lean` `gray -p` worker what is worth
-  keeping, and executes *only* the `ingest-set`/`ingest-edit` lines it
-  emits — the worker's `GRAY_MEMORY_HOME` is a throwaway dir and
-  `GRAY_NO_MEMORY=1` is set, so a poisoned transcript can at worst leave a
-  flagged entry, never wipe. It also runs by itself every
-  20 turns of a session and before compaction. `gray memory distill-log` tails `<home>/memory/distill.log`; the
-  bare `/memory` status line reports the last run.
+The plugin asks Gray to act on lasting corrections in the same turn. It should
+revise an existing note, preserve the parts that still apply and remove a rule
+the user retracts. A one-off exception, a guess about the user or something
+visible in the code belongs outside memory. If a tool or skill could prevent a
+recurring mistake, Gray should suggest that fix.
 
-- **`prompt/context`** serves an index, not the entries: one `key: hint`
-  line (about 8 words) per entry, ranked by relevance to the session's
-  project and then by recency, capped at 1 KiB for the project and 3 KiB
-  for the user. Full text is one
-  `show` away (the `memory` tool or `gray memory show KEY`). The full index
-  goes out once per session; the host drops repeats, so later turns cost
-  nothing. When entries change mid-session, only a numbered delta
-  (`+` added, `~` edited, `-` removed) is appended, so the cached prefix
-  stays intact. A new `compaction_boundary` in the session transcript
-  triggers a fresh full index.
-- **`memory` tool** ops, in the order to prefer them: `remove`, `update`,
-  `add`, `show`. `add` refuses when entries with overlapping keys or words
-  exist and lists them (`force: true` adds anyway).
-- **`/memory …`** runs over `command/run`: `on|off` flips the plugin's own
-  marker (`<home>/memory/enabled`, seeded once from the legacy
-  `memory_auto` config key); bare reports state; everything else is the
-  store CLI below, against the session's cwd.
-- **`gray memory …`** is `cli_argv` forwarding — the host `exec`s this
-  binary, so the store commands also work with no agent running:
+The model decides when to call `kit memory`. It can miss a correction. The
+Memory page shows recent changes and lets you undo them. Turn on **Ask before
+saving** to review chat and background changes before they take effect. You can
+also edit entries directly from the page or CLI.
+
+## How it works
+
+Gray gets an index of project and user notes when a chat begins and after
+compaction. The plugin ranks hints by relevance and recency and caps them at
+1 KiB for the project and 3 KiB for the user. It lists additional keys by name.
+As you work, it sends changes and attaches up to three relevant notes to a
+message. Use `gray memory match "your message"` to check what matches.
+
+Every 20 turns and on a pre-compaction hook, a separate Gray process reviews
+up to 20 recent user messages from the current session. It reads the last
+4 MiB of the local transcript, skips injected context and tool results, applies
+the disclosure redactor and limits the excerpt to 48 KiB. The worker sees
+that excerpt and the relevant project's and user's notes. It runs with
+`--bare --lean` and `GRAY_NO_MEMORY=1`. The plugin validates the proposed
+changes, checks that the note still matches the version reviewed and always
+asks before applying a background deletion.
+
+Use `/memory` to see the last review or `gray memory distill-log` to inspect
+recent runs. The plugin executable also accepts
+`distill-run --session SID --cwd DIR [--model M]`.
+
+## Commands
 
 ```sh
 gray memory [--scope user] set KEY TEXT   # add or replace an entry
@@ -68,18 +68,19 @@ and `GRAY_NO_MEMORY=1` as the hard save kill-switch.
 ```sh
 cargo install --path .        # or: cargo build --release
 gray plugin install ~/.cargo/bin/gray-memory
+gray plugin enable --global memory
 ```
 
-`manifest` answers the CLI probe so registration wires both the sidecar
-and `gray memory` forwarding in one shot.
+The global setting enables prompt context in Gray. Start a new chat after installation.
 
 ## Notes
 
-- `src/redact.rs` includes third-party MIT-licensed code — see `NOTICE.md`.
-- No `host/*` capabilities: the plugin reads and writes only its own
-  directory under the universal memory home: `GRAY_MEMORY_HOME`, else
-  `GRAY_USER_HOME`, else `~/.gray` — never the per-process `GRAY_HOME`, so
-  gateway conversations, sandboxes and handoffs all share one store.
+The plugin keeps its store in `GRAY_MEMORY_HOME`, then `GRAY_USER_HOME`, then
+`~/.gray` in order of preference. It reads the current session from
+`GRAY_HOME/sessions` or `~/.gray/sessions`.
+
+See [NOTICE.md](NOTICE.md) for the redactor and the memory practices adapted
+from Brainmaxxing.
 
 ---
 

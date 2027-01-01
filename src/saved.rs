@@ -49,23 +49,20 @@ fn change<T>(
     let _lock = lock(&path.with_extension("lock"))?;
     let mut all = read(home)?;
     let out = f(&mut all)?;
-    let extra = all.len().saturating_sub(KEPT);
-    all.drain(..extra);
+    let mut extra = all
+        .iter()
+        .filter(|c| c.state != State::Waiting)
+        .count()
+        .saturating_sub(KEPT);
+    all.retain(|c| {
+        if c.state == State::Waiting || extra == 0 {
+            return true;
+        }
+        extra -= 1;
+        false
+    });
     atomic_write(&path, &serde_json::to_string(&all)?)?;
     Ok(out)
-}
-
-fn push(home: &Path, mut new: Change) -> anyhow::Result<()> {
-    change(home, |all| {
-        all.retain(|c| {
-            c.state != State::Waiting
-                || new.state != State::Waiting
-                || (&c.place, &c.key) != (&new.place, &new.key)
-        });
-        new.id = all.iter().map(|c| c.id).max().unwrap_or(0) + 1;
-        all.push(new);
-        Ok(())
-    })
 }
 
 pub(crate) fn asks(home: &Path) -> bool {
@@ -84,76 +81,87 @@ pub(crate) fn set_asks(home: &Path, on: bool) -> anyhow::Result<()> {
     }
 }
 
-pub(crate) struct Before {
-    scope: Scope,
-    text: Option<String>,
+pub(crate) enum Outcome {
+    Saved,
+    Waiting,
+    Unchanged,
 }
 
-pub(crate) fn before(store: &MemoryStore, cmd: &Parsed) -> Before {
+pub(crate) fn from_chat(store: &MemoryStore, cmd: &Parsed) -> anyhow::Result<Outcome> {
     let asked = if cmd.user_scope {
         Scope::User
     } else {
         Scope::Project
     };
     let scope = match cmd.op {
-        IngestOp::Update | IngestOp::Remove => store
-            .scope_holding(asked, &cmd.key)
-            .ok()
-            .flatten()
-            .unwrap_or(asked),
+        IngestOp::Update | IngestOp::Remove => {
+            store.scope_holding(asked, &cmd.key)?.unwrap_or(asked)
+        }
         _ => asked,
     };
-    let text = store.get(scope, &cmd.key).ok().flatten();
-    Before { scope, text }
+    let before = store.get(scope, &cmd.key)?;
+    anyhow::ensure!(
+        cmd.op != IngestOp::Remove || before.is_some(),
+        "no memory entry named '{}'",
+        cmd.key
+    );
+    anyhow::ensure!(
+        cmd.op != IngestOp::Set || before.is_none(),
+        "entry already exists, use update"
+    );
+    record(store, scope, cmd, before, asks(store.home()))
 }
 
-pub(crate) fn note(
-    home: &Path,
+pub(crate) fn record(
     store: &MemoryStore,
+    scope: Scope,
     cmd: &Parsed,
-    before: Before,
-) -> anyhow::Result<()> {
-    let after = store.get(before.scope, &cmd.key)?;
-    if after == before.text {
-        return Ok(());
-    }
-    push(
-        home,
-        Change {
-            id: 0,
-            state: State::Saved,
-            place: store.place(before.scope),
-            key: cmd.key.clone(),
-            before: before.text,
-            after,
-        },
-    )
-}
-
-pub(crate) fn propose(home: &Path, store: &MemoryStore, cmd: &Parsed) -> anyhow::Result<bool> {
-    let before = before(store, cmd);
+    before: Option<String>,
+    ask: bool,
+) -> anyhow::Result<Outcome> {
     let after = match cmd.op {
         IngestOp::Remove => None,
         _ => {
             store.check_ingest(&cmd.key, &cmd.text)?;
-            Some(cmd.text.trim().to_string())
+            let mut text = cmd.text.trim().to_string();
+            if cmd.op == IngestOp::Edit
+                && let Some(old) = &before
+                && !text.contains(old)
+            {
+                text.push_str(&format!(" (was: {old})"));
+            }
+            Some(text)
         }
     };
-    if after == before.text || (cmd.op == IngestOp::Set && before.text.is_some()) {
-        return Ok(false);
+    if after == before {
+        return Ok(Outcome::Unchanged);
     }
-    push(
-        home,
-        Change {
-            id: 0,
-            state: State::Waiting,
-            place: store.place(before.scope),
+    let place = store.place(scope);
+    change(store.home(), |all| {
+        let id = all.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+        if ask {
+            anyhow::ensure!(
+                store.get(scope, &cmd.key)? == before,
+                "memory changed during review"
+            );
+        } else {
+            store.replace_if_current(scope, &cmd.key, before.as_deref(), after.as_deref())?;
+        }
+        all.retain(|c| c.state != State::Waiting || c.place != place || c.key != cmd.key);
+        all.push(Change {
+            id,
+            state: if ask { State::Waiting } else { State::Saved },
+            place,
             key: cmd.key.clone(),
-            before: before.text,
+            before,
             after,
-        },
-    )?;
-    Ok(true)
+        });
+        Ok(if ask {
+            Outcome::Waiting
+        } else {
+            Outcome::Saved
+        })
+    })
 }
 
 fn put(
@@ -163,16 +171,7 @@ fn put(
     to: &Option<String>,
 ) -> anyhow::Result<()> {
     let (store, scope) = open(home, &change.place)?;
-    anyhow::ensure!(
-        &store.get(scope, &change.key)? == from,
-        "this memory has changed since, so it was left alone"
-    );
-    match (from, to) {
-        (Some(_), Some(text)) => store.edit_here(scope, &change.key, text),
-        (Some(_), None) => store.remove_here(scope, &change.key),
-        (None, Some(text)) => store.set(scope, &change.key, text).map(|_| ()),
-        (None, None) => Ok(()),
-    }
+    store.replace_if_current(scope, &change.key, from.as_deref(), to.as_deref())
 }
 
 pub(crate) fn answer(home: &Path, id: &str, yes: bool) -> anyhow::Result<()> {
@@ -213,7 +212,7 @@ fn row(c: &Change) -> Value {
     json!({
         "id": format!("saved-{id}"),
         "title": format!("{verb}: {}", readable(&c.key)),
-        "detail": text.map(|t| hint(&c.key, t)).unwrap_or_default(),
+        "detail": text.map(|t| t.split_once(" Why:").map_or(t.as_str(), |(note, _)| note)).unwrap_or_default(),
         "actions": if waiting {
             json!([
                 {"label": "Allow", "argv": ["page", "allow", id]},
@@ -251,17 +250,17 @@ pub(crate) fn sections(home: &Path) -> anyhow::Result<(Vec<Value>, usize)> {
         out.push(json!({"id": "waiting", "title": "Waiting for your OK", "rows": waiting}));
     }
     if !saved.is_empty() {
-        out.push(json!({"id": "saved", "title": "Saved automatically", "rows": saved}));
+        out.push(json!({"id": "saved", "title": "Recent changes", "rows": saved}));
     }
     Ok((out, count))
 }
 
-pub(crate) fn told(home: &Path) -> String {
+pub(crate) fn told(store: &MemoryStore) -> String {
+    let all = read(store.home()).unwrap_or_default();
+    let project = store.place(Scope::Project);
     let list = |state| {
-        read(home)
-            .unwrap_or_default()
-            .iter()
-            .filter(|c| c.state == state)
+        all.iter()
+            .filter(|c| c.state == state && (c.place == project || c.place == "user"))
             .map(|c| match c.after.as_ref() {
                 Some(text) => format!("- {}: {}\n", c.key, hint(&c.key, text)),
                 None => format!("- {}: delete it\n", c.key),

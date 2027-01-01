@@ -225,6 +225,7 @@ pub(crate) fn best<'a>(
         *held.entry(word).or_default() += 1;
     }
     let count = notes.len() as f64;
+    let threshold = LEAST.min(3.0 * count.ln_1p());
     let usual = weighed.iter().map(BTreeMap::len).sum::<usize>() as f64 / count.max(1.0);
     let mut scored: Vec<(f64, usize)> = weighed
         .iter()
@@ -241,7 +242,7 @@ pub(crate) fn best<'a>(
             let size = 0.5 + 0.5 * note.len() as f64 / usual;
             let score =
                 hits.iter().map(|(weight, rare)| weight * rare).sum::<f64>() / size.max(0.8);
-            (named && hits.len() >= 2 && score >= LEAST).then_some((score, at))
+            (named && hits.len() >= 2 && score >= threshold).then_some((score, at))
         })
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -266,44 +267,67 @@ pub(crate) fn told(key: &str, text: &str) -> String {
     format!("- {key}: {cut}… (rest: `kit memory --op show --key {key}`)\n")
 }
 
-pub(crate) fn asked(transcript: &Path) -> Option<(String, String)> {
-    let mut file = File::open(transcript).ok()?;
-    let len = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))
-        .ok()?;
+fn tail(transcript: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut file = File::open(transcript)?;
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(limit)))?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    for line in bytes.rsplit(|b| *b == b'\n') {
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn user_message(entry: &serde_json::Value) -> Option<(String, String)> {
+    let message = &entry["message"];
+    if message["role"] != "user" || message["injected"] == true {
+        return None;
+    }
+    let text = message["content"]
+        .as_array()?
+        .iter()
+        .filter_map(|block| {
+            (block["type"] == "text")
+                .then(|| block["text"].as_str())
+                .flatten()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.is_empty() || text.starts_with(['[', '<', '↳']) || text.starts_with("Subagent finished")
+    {
+        return None;
+    }
+    Some((
+        format!("{}:{}", entry["entry_id"], entry["timestamp"]),
+        text,
+    ))
+}
+
+pub(crate) fn asked(transcript: &Path) -> Option<(String, String)> {
+    for line in tail(transcript, TAIL_BYTES).ok()?.rsplit(|b| *b == b'\n') {
         let Ok(entry) = serde_json::from_slice::<serde_json::Value>(line) else {
             continue;
         };
-        let message = &entry["message"];
-        if message["role"] == "assistant" {
+        if entry["message"]["role"] == "assistant" {
             return None;
         }
-        if message["role"] != "user" || message["injected"] == true {
-            continue;
+        if let Some(ask) = user_message(&entry) {
+            return Some(ask);
         }
-        let text = message["content"]
-            .as_array()?
-            .iter()
-            .filter_map(|block| {
-                (block["type"] == "text")
-                    .then(|| block["text"].as_str())
-                    .flatten()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if text.is_empty()
-            || text.starts_with(['[', '<', '↳'])
-            || text.starts_with("Subagent finished")
-        {
-            return None;
-        }
-        return Some((
-            format!("{}:{}", entry["entry_id"], entry["timestamp"]),
-            text,
-        ));
     }
     None
+}
+
+pub(crate) fn recent(sid: &str, limit: usize) -> anyhow::Result<String> {
+    anyhow::ensure!(crate::valid_session_id(sid), "invalid session id");
+    let dir = crate::sessions_dir().ok_or_else(|| anyhow::anyhow!("missing session directory"))?;
+    let path = dir.join(format!("{sid}.jsonl"));
+    let bytes = tail(&path, 4 * 1024 * 1024)?;
+    let mut messages: Vec<String> = bytes
+        .rsplit(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .filter_map(|entry| user_message(&entry))
+        .take(limit)
+        .map(|(_, text)| crate::redact::redact_for_disclosure(&text).into_text())
+        .collect();
+    messages.reverse();
+    Ok(messages.join("\n\n"))
 }

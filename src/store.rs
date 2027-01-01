@@ -252,12 +252,14 @@ impl MemoryStore {
                 );
                 serde_json::from_value(value)
                     .ok()
-                    .filter(|s: &SessionState| s.v == 2)
+                    .filter(|s: &SessionState| s.v == 3)
             }
             None => None,
         };
-        let fresh = saved.is_none();
+        let manual = self.root.join("distill.off").exists();
+        let fresh = saved.as_ref().is_none_or(|s| s.manual != manual);
         let mut state = saved.unwrap_or_default();
+        state.manual = manual;
         let (boundaries, offset) = transcript
             .map(|t| count_compactions(t, state.offset, state.boundaries, fresh))
             .unwrap_or((state.boundaries, state.offset));
@@ -273,7 +275,7 @@ impl MemoryStore {
             }
         }
         let out = if fresh || compacted {
-            state.v = 2;
+            state.v = 3;
             state.project = self.project.clone();
             state.base = index.render();
             state.served = current;
@@ -759,6 +761,48 @@ impl MemoryStore {
         }
     }
 
+    pub(crate) fn home(&self) -> &Path {
+        self.root.parent().expect("memory directory has a parent")
+    }
+
+    pub(crate) fn replace_if_current(
+        &self,
+        scope: Scope,
+        key: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> anyhow::Result<()> {
+        validate_key(key)?;
+        if let Some(text) = to {
+            validate_text(text)?;
+        }
+        self.change(scope, |entries| {
+            ensure!(
+                entries.get(key).map(String::as_str) == from,
+                "this memory has changed since, so it was left alone"
+            );
+            if let Some(old) = from {
+                self.append_history(
+                    scope,
+                    key,
+                    old,
+                    if to.is_some() { "update" } else { "remove" },
+                )?;
+            }
+            if let Some(text) = to {
+                ensure!(
+                    from.is_some() || !entries.values().any(|v| v == text),
+                    "that text is already stored under another key"
+                );
+                entries.insert(key.into(), text.into());
+            } else {
+                entries.remove(key);
+            }
+            Ok(true)
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn check_ingest(&self, key: &str, text: &str) -> anyhow::Result<()> {
         validate_key(key)?;
         validate_text(text)?;
@@ -1059,6 +1103,7 @@ const NAMES_BYTES: usize = 2048;
 #[serde(default)]
 struct SessionState {
     v: u32,
+    manual: bool,
     project: String,
     base: String,
     served: BTreeMap<String, String>,
